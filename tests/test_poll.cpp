@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 #include <session/core.hpp>
 #include <session/network/session_network.hpp>
+#include <thread>
 
 #include "test_helper.hpp"
 
@@ -133,6 +134,23 @@ TEST_CASE("Core automatic polling", "[core][poll]") {
     CHECK(params_for(*mock_net->sent_requests[0].request.body, 21)["last_hash"] == "hash1");
 }
 
+TEST_CASE("Poll: attaching a network polls at once", "[core][poll]") {
+    TempCore core;
+    // Attached as an application attaches one, rather than through attach_mock_network, which
+    // turns this off for the tests that drive every poll themselves.
+    auto net = std::make_unique<MockNetwork>(network::config::Config{});
+    auto* mock_net = net.get();
+    mock_net->core = &*core;
+    core->set_network(std::move(net));
+
+    // Long before the poll interval: the attach queued a poll of its own.
+    TestHelper::drain(*core);
+    REQUIRE(mock_net->sent_requests.size() == 1);
+    CHECK(mock_net->sent_requests[0].request.endpoint == "batch");
+    CHECK(namespaces_in(*mock_net->sent_requests[0].request.body) ==
+          std::vector<int16_t>{-21, 0, 2, 3, 4, 5, 21});
+}
+
 TEST_CASE(
         "Polling uses per-node last_hash to avoid missing messages on swarm-member switch",
         "[core][poll]") {
@@ -206,6 +224,63 @@ TEST_CASE(
         auto p = params_for(*mock_net->sent_requests[0].request.body, 21);
         CHECK(p["last_hash"] == "xyz");
     }
+}
+
+TEST_CASE("Poll: a one-shot Core never starts polling", "[core][poll]") {
+    TempCore core{core::one_shot{}};
+    CHECK(core->one_shot());
+    auto* mock_net = attach_mock_network(*core);
+
+    // Short enough that an ordinary Core would have polled several times over.
+    core->set_poll_interval(10ms);
+    std::this_thread::sleep_for(150ms);
+    TestHelper::drain(*core);
+
+    CHECK(std::ranges::none_of(mock_net->sent_requests, [](const MockNetwork::SentRequest& r) {
+        return r.request.endpoint == "batch";
+    }));
+}
+
+TEST_CASE("Poll: attaching a network to a one-shot Core starts no poll", "[core][poll]") {
+    TempCore core{core::one_shot{}};
+    // Attached by hand, not through attach_mock_network, which turns the poll on attach off.
+    auto net = std::make_unique<MockNetwork>();
+    auto* mock_net = net.get();
+    mock_net->core = &*core;
+    core->set_network(std::move(net));
+    TestHelper::drain(*core);
+
+    CHECK(std::ranges::none_of(mock_net->sent_requests, [](const MockNetwork::SentRequest& r) {
+        return r.request.endpoint == "batch";
+    }));
+}
+
+TEST_CASE(
+        "Poll: nothing is polled while receiving is paused, and resuming polls at once",
+        "[core][poll]") {
+    TempCore core;
+    auto* mock_net = attach_mock_network(*core);
+    auto polls = [&] {
+        return std::ranges::count_if(
+                mock_net->sent_requests,
+                [](const MockNetwork::SentRequest& r) { return r.request.endpoint == "batch"; });
+    };
+
+    core->set_receiving(false);
+    TestHelper::drain(*core);
+    mock_net->sent_requests.clear();
+
+    // Short enough that a Core still receiving would have polled several times over.
+    core->set_poll_interval(10ms);
+    std::this_thread::sleep_for(150ms);
+    TestHelper::drain(*core);
+    CHECK(polls() == 0);
+
+    // Not a whole interval later: the app is back and wants what arrived meanwhile.
+    core->set_poll_interval(1h);
+    core->set_receiving(true);
+    TestHelper::drain(*core);
+    CHECK(polls() == 1);
 }
 
 TEST_CASE("Poll: the sync cursor advances only after the batch is handled", "[core][poll]") {
